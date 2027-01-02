@@ -23,7 +23,9 @@ use tokio::net::TcpListener;
 use crate::config::{Config, RequestLoggingConfig};
 use crate::players::{FilterPolicy, build_scheduler};
 use crate::rest::error::error_middleware;
+use crate::rest::streams as rest_streams;
 use crate::rest::{api_version_header, auth_middleware, players, request_log_middleware, routes};
+use crate::streams::MediaStreamService;
 use crate::telemetry::metrics::AppMetrics;
 use crate::telemetry::stats::CpuSampler;
 
@@ -47,6 +49,7 @@ pub(crate) struct AppState {
     pub(crate) frame_buffer_duration: Duration,
     pub(crate) stuck_threshold: Duration,
     pub(crate) sessions: Arc<SessionStore>,
+    pub(crate) streams: Arc<MediaStreamService>,
     pub(crate) scheduler: Scheduler,
     pub(crate) route_planner: Option<Arc<RoutePlanner>>,
     pub(crate) metrics_endpoint: Option<String>,
@@ -85,6 +88,15 @@ impl AppState {
             .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
             .unwrap_or(1);
 
+        let codecs = Arc::new(codecs);
+        let metrics = Arc::new(AppMetrics::default());
+        let streams = Arc::new(MediaStreamService::new(
+            Arc::clone(&sources),
+            Arc::clone(&codecs),
+            Arc::clone(&metrics),
+            tokio::runtime::Handle::try_current().ok(),
+        ));
+
         Ok(Self {
             password: config.kairo.password.clone().filter(|p| !p.is_empty()),
             start: Instant::now(),
@@ -95,7 +107,7 @@ impl AppState {
                     .map_err(anyhow::Error::msg)?,
             ),
             sources,
-            codecs: Arc::new(codecs),
+            codecs,
             filter_policy: FilterPolicy::configured(&config.kairo.filters),
             default_crossfade: config.crossfade.to_engine(),
             opus_bitrate: config.kairo.opus_bitrate(),
@@ -107,7 +119,8 @@ impl AppState {
             scheduler: build_scheduler(),
             route_planner,
             metrics_endpoint,
-            metrics: Arc::new(AppMetrics::default()),
+            metrics,
+            streams,
             request_log: config.logging.request.clone(),
         })
     }
@@ -140,12 +153,16 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v4/routeplanner/status", get(routes::routeplanner_status))
         .route("/v4/routeplanner/free/address", post(routes::routeplanner_free_address))
         .route("/v4/routeplanner/free/all", post(routes::routeplanner_free_all))
+        .route("/v4/streams", post(rest_streams::create).get(rest_streams::list))
+        .route("/v4/streams/{id}", get(rest_streams::get).delete(rest_streams::delete))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .layer(middleware::from_fn(error_middleware))
         .layer(middleware::from_fn(api_version_header));
 
     let mut app = Router::new()
         .route("/v4/websocket", get(ws::websocket))
+        // Players such as ffmpeg cannot send headers, so the audio URL carries its own token.
+        .route("/v4/streams/{id}/audio", get(rest_streams::audio))
         .merge(protected)
         .fallback(|| async { (StatusCode::NOT_FOUND, "Not Found") })
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY))
@@ -182,6 +199,7 @@ pub async fn serve(
     let watchdog_sessions = Arc::clone(&state.sessions);
     let watchdog_scheduler = state.scheduler.clone();
     let watchdog_metrics = Arc::clone(&state.metrics);
+    let watchdog_streams = Arc::clone(&state.streams);
     let mut watchdog_stop = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -196,6 +214,7 @@ pub async fn serve(
                 }
                 _ = tick.tick() => {
                     sec_count = sec_count.wrapping_add(1);
+                    watchdog_streams.cleanup_expired();
                     let sched = watchdog_scheduler.metrics();
                     watchdog_metrics.tick_frame_window(
                         sched.frames_passthrough.saturating_add(sched.frames_mixed),
@@ -216,9 +235,12 @@ pub async fn serve(
         }
     });
 
+    let shutdown_streams = Arc::clone(&state.streams);
     let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
+            // Ends the audio responses, so graceful shutdown does not wait for them.
+            shutdown_streams.shutdown();
         });
 
     let result = tokio::select! {

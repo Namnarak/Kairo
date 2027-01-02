@@ -6,6 +6,7 @@ pub mod telemetry;
 mod players;
 mod rest;
 mod server;
+mod streams;
 
 pub(crate) mod utils {
     use std::sync::{Mutex, MutexGuard};
